@@ -1,0 +1,395 @@
+import bpy
+import numpy as np
+from bpy.app.handlers import persistent
+
+
+def load_frame(i):
+    data = np.load(f"C:/Users/gurma/Documents/UofT/2025-2026/2. Winter/AST1410/Project/1_Msun/cleaned_data/frame_{i}.npy", allow_pickle=True).item()
+    return data["age"], data["r"], data["T"], data["rho"]
+
+
+def make_radial_texture(r, vals, name="RadialTex"):
+    """
+    r: radius array, normalized to [0,1]
+    vals: normalized data (e.g., rho or T) in [0, 1]
+    """
+    # Create a 1D image
+    width = 256
+    pixels = np.zeros((width, 4), dtype=np.float32)
+    for i in range(width):
+        x = i / (width - 1)
+        val = np.interp(x, r, vals)
+        pixels[i] = [val, val, val, 1.0]  # RGBA
+
+    # Create Blender image
+    img = bpy.data.images.new(name, width=width, height=1)
+    img.pixels = pixels.flatten()
+    return img
+
+
+def apply_volume_material(obj, density_image=None, temperature_image=None, max_radius=1.0, emission_strength_default=20.0, density_default=5.0):
+    mat = bpy.data.materials.new(name="VolumeMat")
+    mat.use_nodes = True
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    # Material Output
+    output = nodes.new("ShaderNodeOutputMaterial")
+
+    # Principled Volume
+    volume = nodes.new("ShaderNodeVolumePrincipled")
+    volume.inputs["Emission Strength"].default_value = emission_strength_default
+    volume.inputs["Density"].default_value = density_default
+    links.new(volume.outputs["Volume"], output.inputs["Volume"])
+
+    # Position -> radius
+    position = nodes.new("ShaderNodeNewGeometry")
+
+    length = nodes.new("ShaderNodeVectorMath")
+    length.operation = 'LENGTH'
+    links.new(position.outputs["Position"], length.inputs[0])
+
+    # Normalize radius
+    scale = nodes.new("ShaderNodeMath")
+    scale.operation = 'DIVIDE'
+    scale.inputs[1].default_value = max_radius
+    links.new(length.outputs["Value"], scale.inputs[0])
+
+    ### DENSITY TEXTURE ###
+    tex_density = nodes.new("ShaderNodeTexImage")
+    tex_density.image = density_image
+    tex_density.interpolation = 'Linear'
+    tex_density.extension = 'CLIP'
+
+    # use radius as X coordinate
+    combine = nodes.new("ShaderNodeCombineXYZ")
+    links.new(scale.outputs["Value"], combine.inputs[0])
+    links.new(combine.outputs["Vector"], tex_density.inputs["Vector"])
+    
+    # Convert RGB -> BW
+    rgb_to_bw = nodes.new("ShaderNodeRGBToBW")
+    links.new(tex_density.outputs["Color"], rgb_to_bw.inputs["Color"])
+    
+    # Multiply to make visible
+    mult_node = nodes.new("ShaderNodeMath")
+    mult_node.operation = 'MULTIPLY'
+    mult_node.inputs[1].default_value = 5.0
+    links.new(rgb_to_bw.outputs[0], mult_node.inputs[0])
+
+    # Connect to Principled Volume density
+    links.new(mult_node.outputs["Value"], volume.inputs["Density"])
+
+    ### TEMPERATURE TEXTURE ###
+    tex_temp = nodes.new("ShaderNodeTexImage")
+    tex_temp.image = temperature_image
+    tex_temp.interpolation = 'Linear'
+    tex_temp.extension = 'CLIP'
+
+    combine2 = nodes.new("ShaderNodeCombineXYZ")
+    links.new(scale.outputs["Value"], combine2.inputs[0])
+    links.new(combine2.outputs["Vector"], tex_temp.inputs["Vector"])
+
+    # Adjust ramp stops for realistic stellar colors
+    color_ramp = nodes.new("ShaderNodeValToRGB")
+    color_ramp.color_ramp.elements[0].color = (0.0, 1.0, 0.0, 1)  # blue
+    color_ramp.color_ramp.elements[1].color = (0.0, 1.0, 0.0, 1)  # near-white    
+    
+    links.new(tex_temp.outputs["Color"], color_ramp.inputs["Fac"])
+    links.new(color_ramp.outputs["Color"], volume.inputs["Color"])
+    
+    
+def frame_handler(scene):
+    frame = scene.frame_current
+    print(f"\n\nFrame handler running on frame {frame}.")
+
+    if "StarVolume" not in bpy.data.objects:
+        print("'StarVolume' object not found in bpy data.")
+        return
+
+    try:
+        age, r, T, rho = load_frame(frame - 1)
+    except:
+        print("Could not load data for this frame.")
+        return
+
+    obj = bpy.data.objects["StarVolume"]
+    update_star(obj, age, r, T, rho)
+    print("Successfully updated star object for this frame.")
+
+
+
+
+### MAIN CODE ###
+
+# delete star if it exists
+if "StarVolume" in bpy.data.objects:
+    to_delete = bpy.data.objects.get("StarVolume")
+    bpy.data.objects.remove(to_delete, do_unlink=True)
+
+# initialize star
+bpy.ops.mesh.primitive_uv_sphere_add(radius=1, segments=64, ring_count=32)
+obj = bpy.context.object
+obj.name = "StarVolume"
+
+# get cleaned MESA output data
+age, r, T, rho = load_frame(100)  # start with zeroth frame
+
+### COMPUTE RHO INFORMATION ###
+# rho is in [0, 1] in linear space; take its log
+rho_norm = np.log10(rho + 1e-13)
+# shift values so the minimum is 0
+rho_norm = rho_norm - np.min(rho_norm)
+# renormalize values to be in [0, 1], now in log space
+rho_norm = rho_norm / np.max(rho_norm)
+
+density_image = make_radial_texture(r, rho, name="DensityTex")
+
+## set brightness values for emission based on this rho
+## idea: make rho range from [x, 1] where 0 < x < 1 
+## TODO: make a more robust analogue for brightness (e.g. something computed with rho)
+#b_scale = 0.9  # this is 1 - x in the above; larger means more rho-dependence
+#b_measure = (1 - b_scale) + b_scale * rho_norm
+    
+
+### COMPUTE TEMPERATURE INFORMATION ###
+# compute normalized temperature measure in the same way as is done for rho
+T_norm = np.log10(T + 1e-13)
+T_norm = T_norm - np.min(T_norm)
+T_norm = T_norm / np.max(T_norm)
+
+temperature_image = make_radial_texture(r, T, name="TempTex")
+
+## set Teff-based star surface colour using https://arxiv.org/pdf/2101.06254
+## TODO: update to get actual Teff from MESA history
+## for now, assume ~solar Teff and log g = 4.5
+
+## TODO: solidify the scaling used for colours
+## idea: make the difference from white larger (1 stays 1, <1 becomes <<1)
+#c_scaling = 16
+#c_surf = np.array([1.0, 0.931, 0.905, 1])*c_scaling - (c_scaling - 1)
+## use white for stellar centre
+#c_centre = np.array([1., 1., 1., 1.])
+
+# apply the textures
+apply_volume_material(
+    obj, 
+    density_image=density_image, 
+    temperature_image=temperature_image,
+    max_radius=1.0, 
+    emission_strength_default=1.0,
+    density_default=0.0001,
+    )
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+### 2D TEST ###
+
+
+#def create_star_interior_mesh(name="Star"):
+#    # add circle with one face
+#    bpy.ops.mesh.primitive_circle_add(
+#        vertices=16, 
+#        radius=1,
+#        fill_type='NGON',
+#    )
+#    
+#    # add several inset layers to the face
+#    bpy.ops.object.mode_set(mode='EDIT')
+#    num_layers = 40
+#    for i in range(1, num_layers):
+#        bpy.ops.mesh.inset(thickness=1./num_layers, depth=0.0)
+#    bpy.ops.object.mode_set(mode='OBJECT')
+#    
+#    # assign the circle to a variable
+#    obj = bpy.context.object
+#    obj.name = name
+
+#    # store original vertex positions
+#    obj["base_positions"] = [(v.co.x, v.co.y, v.co.z) for v in obj.data.vertices]
+
+#    return obj
+
+
+#def update_star(obj, age, r, T, rho):
+#    mesh = obj.data
+#    base_positions = obj["base_positions"]
+
+
+#    ### COMPUTE RHO INFORMATION ###
+#    # rho is in (0, 1] in linear space; take its log
+#    rho_norm = np.log10(rho + 1e-13)
+#    # shift values so the minimum is 0
+#    rho_norm = rho_norm - np.min(rho_norm)
+#    # renormalize values to be in (0, 1], now in log space
+#    rho_norm = rho_norm / np.max(rho_norm)
+#    
+#    # set brightness values for emission based on this rho
+#    # idea: make rho range from [x, 1] where 0 < x < 1 
+#    # TODO: make a more robust analogue for brightness (e.g. something computed with rho)
+#    b_scale = 0.9  # this is 1 - x in the above; larger means more rho-dependence
+#    b_measure = (1 - b_scale) + b_scale * rho_norm
+#        
+#    
+#    ### COMPUTE TEMPERATURE INFORMATION ###
+#    # compute normalized temperature measure in the same way as is done for rho
+#    T_norm = np.log10(T + 1e-13)
+#    T_norm = T_norm - np.min(T_norm)
+#    T_norm = T_norm / np.max(T_norm)
+#    
+#    # set Teff-based star surface colour using https://arxiv.org/pdf/2101.06254
+#    # TODO: update to get actual Teff from MESA history
+#    # for now, assume ~solar Teff and log g = 4.5
+#    
+#    # TODO: solidify the scaling used for colours
+#    # idea: make the difference from white larger (1 stays 1, <1 becomes <<1)
+#    c_scaling = 16
+#    c_surf = np.array([1.0, 0.931, 0.905, 1])*c_scaling - (c_scaling - 1)
+#    # use white for stellar centre
+#    c_centre = np.array([1., 1., 1., 1.])
+#    
+#    
+#    ### UPDATE COLOUR AND EMISSION BRIGHTNESS FOR EACH VERTEX ###
+#    color_layer = mesh.color_attributes["temperature"]
+#    density_layer = mesh.color_attributes["density"]
+#    for poly in mesh.polygons:
+#        for loop_index in poly.loop_indices:
+#            vert_index = mesh.loops[loop_index].vertex_index
+#            x0, y0, z0 = base_positions[vert_index]
+#            r_vertex = np.sqrt(x0**2 + y0**2)
+#            
+#            # interpolate temperature measure
+#            temp = np.interp(r_vertex, r[::-1], T_norm[::-1])
+#            
+#            # interpolate color between central and surface colors
+#            color = tuple(temp * c_centre + (1 - temp) * c_surf)
+#            
+#            # interpolate brightness measure
+#            brightness = np.interp(r_vertex, r[::-1], b_measure[::-1])
+#            
+#            # update color and brightness
+#            color_layer.data[loop_index].color = color
+#            density_layer.data[loop_index].color = (brightness, brightness, brightness, 1)
+#            print("Star temperatures and brightnesses updated.")
+#        
+#    
+#    ### HARD UPDATE OBJECT TO ENSURE RENDER WITH NEW VALUES ###
+#    mesh.update()
+#    obj.data.update()
+#        
+
+
+#def frame_handler(scene):
+#    frame = scene.frame_current
+#    print(f"\n\nFrame handler running on frame {frame}.")
+
+#    if "Star" not in bpy.data.objects:
+#        print("'Star' object not found in bpy data.")
+#        return
+
+#    try:
+#        age, r, T, rho = load_frame(frame - 1)
+#    except:
+#        print("Could not load data for this frame.")
+#        return
+
+#    obj = bpy.data.objects["Star"]
+#    update_star(obj, age, r, T, rho)
+#    print("Successfully updated star object for this frame.")
+
+
+#def apply_color_brightness_material(obj):
+#    mat = bpy.data.materials.new(name="StarMat")
+#    mat.use_nodes = True
+
+#    nodes = mat.node_tree.nodes
+#    links = mat.node_tree.links
+
+#    nodes.clear()
+
+#    # temperature color
+#    temp_node = nodes.new("ShaderNodeVertexColor")
+#    temp_node.layer_name = "temperature"
+
+#    # density
+#    dens_node = nodes.new("ShaderNodeVertexColor")
+#    dens_node.layer_name = "density"
+
+#    # convert color to value
+#    rgb_to_bw = nodes.new("ShaderNodeRGBToBW")
+#    links.new(dens_node.outputs["Color"], rgb_to_bw.inputs["Color"])
+
+#    # scale brightness
+#    multiply = nodes.new("ShaderNodeMath")
+#    multiply.operation = 'MULTIPLY'
+#    multiply.inputs[1].default_value = 10  # tweak this!
+
+#    links.new(rgb_to_bw.outputs["Val"], multiply.inputs[0])
+
+#    # Emission
+#    emission = nodes.new("ShaderNodeEmission")
+#    links.new(temp_node.outputs["Color"], emission.inputs["Color"])
+#    links.new(multiply.outputs["Value"], emission.inputs["Strength"])
+
+#    # Output
+#    output = nodes.new("ShaderNodeOutputMaterial")
+#    links.new(emission.outputs["Emission"], output.inputs["Surface"])
+
+#    obj.data.materials.clear()
+#    obj.data.materials.append(mat)
+#    
+#    
+#def ensure_color_layers(obj):
+#    mesh = obj.data
+#    if "temperature" not in mesh.color_attributes:
+#        mesh.color_attributes.new(
+#            name="temperature",
+#            type='FLOAT_COLOR',
+#            domain='CORNER'
+#        )
+#        
+#    if "density" not in mesh.color_attributes:
+#        mesh.color_attributes.new(
+#            name="density",
+#            type='FLOAT_COLOR',
+#            domain='CORNER'
+#        )
+
+
+## set up blender to automatically handle frame updates for animation
+#bpy.app.handlers.frame_change_pre.clear()
+#bpy.app.handlers.frame_change_pre.append(frame_handler)
+
+
+## (re-)initialize star
+#if "Star" in bpy.data.objects:
+#    to_delete = bpy.data.objects.get("Star")
+#    bpy.data.objects.remove(to_delete, do_unlink=True)
+#obj = create_star_interior_mesh()
+
+## make it smooth-edged
+#add_subdivision(obj)
+
+## initialize temperature-based colours
+#ensure_color_layers(obj)
+#apply_color_brightness_material(obj)
